@@ -12,18 +12,174 @@
   (let ((input '("autovt@" ["autovt@" "disabled"])))
     (should (not (daemons-systemd--item-is-simple-service-p input)))))
 
-(ert-deftest systemd-list-test ()
-  (let* ((dummy-output "
+(defconst daemons-systemd-test--unit-files "
 accounts-daemon.service                      disabled
 alsa-state.service                           static  
 auditd.service                               enabled 
-autovt@.service                              enabled ")
-         (daemons--shell-command-to-string-fun (lambda (_) dummy-output))
-         (expected '(("accounts-daemon" ["accounts-daemon" "disabled"])
-                     ("alsa-state" ["alsa-state" "static"])
-                     ("auditd" ["auditd" "enabled"]))))
+autovt@.service                              enabled "
+  "systemctl list-unit-files output.")
+
+(defconst daemons-systemd-test--units "
+  accounts-daemon.service   loaded    active   running Accounts Service
+\u25cf auditd.service            loaded    failed   failed  Security Auditing Service
+  getty@tty1.service        loaded    active   running Getty on tty1
+  transient-only.service    loaded    active   running Not in unit files"
+  "systemctl list-units --all output, with a bullet on the failed unit.")
+
+(defun daemons-systemd-test--list-command-fun (unit-files units)
+  "Return a shell stub that answers list-unit-files with UNIT-FILES, list-units with UNITS."
+  `(lambda (cmd)
+     (cond ((string-match-p "list-unit-files" cmd) ,unit-files)
+           ((string-match-p "list-units" cmd) ,units)
+           (t (error "Unexpected command %s" cmd)))))
+
+(ert-deftest systemd-list-test ()
+  (let* ((daemons-systemd-color nil)
+         (daemons--shell-command-to-string-fun
+          (daemons-systemd-test--list-command-fun
+           daemons-systemd-test--unit-files daemons-systemd-test--units))
+         (expected '(("accounts-daemon" ["accounts-daemon" "disabled" "running"])
+                     ("alsa-state" ["alsa-state" "static" "inactive"])
+                     ("auditd" ["auditd" "enabled" "failed"]))))
     (should (equal expected
                    (daemons-systemd--list)))))
+
+(ert-deftest systemd-list-commands-test ()
+  (dolist (case '((nil . ("systemctl list-units --type=service --all --no-legend"
+                          "systemctl list-unit-files --type=service --no-legend"))
+                  (t . ("systemctl --user list-units --type=service --all --no-legend"
+                        "systemctl --user list-unit-files --type=service --no-legend"))))
+    (let* ((daemons-systemd-is-user (car case))
+           (commands nil)
+           (daemons--shell-command-to-string-fun
+            (lambda (cmd) (push cmd commands) "")))
+      (daemons-systemd--list)
+      (should (equal (cdr case) (nreverse commands))))))
+
+(ert-deftest systemd-active-state-test ()
+  (dolist (case '((("active" "running") . "running")
+                  (("active" "exited") . "exited")
+                  (("inactive" "dead") . "dead")
+                  (("failed" "failed") . "failed")
+                  (("activating" "start-pre") . "activating")
+                  (("activating" "auto-restart") . "activating")
+                  (("deactivating" "stop-sigterm") . "deactivating")
+                  (("reloading" "reload") . "reloading")))
+    (should (equal (cdr case) (apply #'daemons-systemd--active-state (car case))))))
+
+(ert-deftest systemd-active-states-test ()
+  (let* ((daemons--shell-command-to-string-fun
+          (lambda (_) (concat daemons-systemd-test--units "
+  nope.service              not-found inactive dead    nope.service
+  helper.service            loaded    activating start-pre Helper")))
+         (states (daemons-systemd--active-states)))
+    (should (equal "running" (gethash "accounts-daemon.service" states)))
+    (should (equal "failed" (gethash "auditd.service" states)))
+    (should (equal "dead" (gethash "nope.service" states)))
+    (should (equal "activating" (gethash "helper.service" states)))
+    (should-not (gethash "\u25cf" states))))
+
+(ert-deftest systemd-active-states-query-failed-test ()
+  (let ((daemons--shell-command-to-string-fun
+         (lambda (_) "Failed to connect to bus: No such file or directory\n")))
+    (should-not (daemons-systemd--active-states)))
+  (let ((daemons--shell-command-to-string-fun
+         (lambda (_) (concat "Warning: something odd\n" daemons-systemd-test--units))))
+    (let ((states (daemons-systemd--active-states)))
+      (should (equal "running" (gethash "accounts-daemon.service" states)))
+      (should-not (gethash "Warning:" states))))
+  (let ((daemons--shell-command-to-string-fun (lambda (_) "")))
+    (should (hash-table-p (daemons-systemd--active-states)))))
+
+(ert-deftest systemd-list-query-failed-test ()
+  (let* ((daemons-systemd-color t)
+         (daemons--shell-command-to-string-fun
+          (daemons-systemd-test--list-command-fun
+           daemons-systemd-test--unit-files
+           "Failed to connect to bus: No such file or directory\n"))
+         (rows (daemons-systemd--list)))
+    (should (equal '("unknown" "unknown" "unknown")
+                   (mapcar (lambda (row) (aref (cadr row) 2)) rows)))
+    (should-not (get-text-property 0 'font-lock-face (aref (cadr (car rows)) 2)))))
+
+(ert-deftest systemd-active-colours-test ()
+  (let ((daemons-systemd-color t))
+    (dolist (case '(("running" . daemons-systemd-enabled)
+                    ("exited" . daemons-systemd-enabled)
+                    ("failed" . daemons-systemd-bad)
+                    ("activating" . daemons-systemd-changing)
+                    ("deactivating" . daemons-systemd-changing)
+                    ("reloading" . daemons-systemd-changing)
+                    ("dead" . daemons-systemd-disabled)
+                    ("inactive" . daemons-systemd-disabled)))
+      (let ((s (daemons-systemd--active-color (car case))))
+        (should (equal (car case) s))
+        (should (eq (cdr case) (get-text-property 0 'font-lock-face s))))))
+  (let ((daemons-systemd-color nil))
+    (should-not (get-text-property 0 'font-lock-face
+                                   (daemons-systemd--active-color "failed")))))
+
+(ert-deftest systemd-list-colours-both-columns-test ()
+  (let* ((daemons-systemd-color t)
+         (daemons--shell-command-to-string-fun
+          (daemons-systemd-test--list-command-fun
+           daemons-systemd-test--unit-files daemons-systemd-test--units))
+         (rows (daemons-systemd--list))
+         (face (lambda (name column)
+                 (get-text-property 0 'font-lock-face
+                                    (aref (cadr (assoc name rows)) column)))))
+    (should (eq 'daemons-systemd-enabled (funcall face "auditd" 1)))
+    (should (eq 'daemons-systemd-bad (funcall face "auditd" 2)))
+    (should (eq 'daemons-systemd-disabled (funcall face "accounts-daemon" 1)))
+    (should (eq 'daemons-systemd-enabled (funcall face "accounts-daemon" 2)))
+    (should (eq 'daemons-systemd-static (funcall face "alsa-state" 1)))
+    (should (eq 'daemons-systemd-disabled (funcall face "alsa-state" 2)))))
+
+(ert-deftest systemd-list-revert-picks-up-state-change-test ()
+  (let* ((daemons-systemd-color nil)
+         (units "  auditd.service loaded active running Auditing")
+         (daemons--shell-command-to-string-fun
+          (lambda (cmd)
+            (funcall (daemons-systemd-test--list-command-fun
+                      daemons-systemd-test--unit-files units)
+                     cmd)))
+         (active (lambda (name)
+                   (goto-char (point-min))
+                   (while (not (equal name (tabulated-list-get-id)))
+                     (forward-line))
+                   (aref (tabulated-list-get-entry) 2))))
+    (cl-letf (((symbol-function 'daemons-init-system-submodule) (lambda () 'daemons-systemd)))
+      (with-temp-buffer
+        (daemons-mode)
+        (setq-local tabulated-list-entries
+                    (lambda () (daemons--list 'daemons-systemd)))
+        (tabulated-list-print)
+        (should (equal ["Daemon (service)" "Enabled" "Active"]
+                       (vconcat (mapcar #'car tabulated-list-format))))
+        (should (equal "running" (funcall active "auditd")))
+        (setq units "\u25cf auditd.service loaded failed failed Auditing")
+        (revert-buffer)
+        (should (equal "failed" (funcall active "auditd")))))))
+
+(ert-deftest systemd-list-sorts-by-active-test ()
+  (let ((daemons-systemd-color t)
+        (daemons--shell-command-to-string-fun
+         (daemons-systemd-test--list-command-fun
+          daemons-systemd-test--unit-files daemons-systemd-test--units)))
+    (cl-letf (((symbol-function 'daemons-init-system-submodule) (lambda () 'daemons-systemd)))
+      (with-temp-buffer
+        (daemons-mode)
+        (setq-local tabulated-list-entries
+                    (lambda () (daemons--list 'daemons-systemd)))
+        (should (nth 2 (aref tabulated-list-format 2)))
+        (setq tabulated-list-sort-key (cons "Active" nil))
+        (tabulated-list-print)
+        (goto-char (point-min))
+        (let (ids)
+          (while (tabulated-list-get-id)
+            (push (tabulated-list-get-id) ids)
+            (forward-line))
+          (should (equal '("auditd" "alsa-state" "accounts-daemon") (nreverse ids))))))))
 
 (defconst daemons-systemd-test--failed-status
   (concat
@@ -304,3 +460,84 @@ A local /sudo:: directory, as from `daemons-always-sudo', is not remote."
          (lambda (_) "LoadState=error\nActiveState=inactive\nSubState=dead\nUnitFileState=\nActiveEnterTimestamp=n/a\n")))
     (should (equal "foo.service: error, inactive (dead)"
                    (daemons-systemd--status-line "foo")))))
+
+(ert-deftest systemd-list-ignores-colour-escapes-test ()
+  "Output coloured by SYSTEMD_COLORS in the environment still parses."
+  (let* ((daemons-systemd-color nil)
+         (red (lambda (s) (concat "\e[0;1;31m" s "\e[0m")))
+         (daemons--shell-command-to-string-fun
+          (daemons-systemd-test--list-command-fun
+           (concat "auditd.service " "\e[0;1;32menabled\e[0m" "\n")
+           (concat (funcall red "●") (funcall red " ") (funcall red "auditd.service")
+                   (funcall red " ") "loaded " (funcall red "failed") (funcall red " ")
+                   (funcall red "failed") (funcall red " ") "Security Auditing Service\n"))))
+    (should (equal '(("auditd" ["auditd" "enabled" "failed"]))
+                   (daemons-systemd--list)))))
+
+(ert-deftest systemd-list-alias-shows-unit-state-test ()
+  "An alias shows the state of its unit, from one systemctl show call."
+  (let* ((daemons-systemd-color nil)
+         (daemons-systemd-is-user nil)
+         (commands nil)
+         (daemons--shell-command-to-string-fun
+          (lambda (cmd)
+            (push cmd commands)
+            (cond ((string-match-p "list-unit-files" cmd) "
+bluetooth.service          enabled
+dbus-org.bluez.service     alias
+chronyd.service            alias
+getty@.service             static
+autovt@.service            alias")
+                  ((string-match-p "list-units" cmd) "
+  bluetooth.service   loaded active running Bluetooth service
+  chrony.service      loaded failed failed  NTP")
+                  ((string-match-p " show -p Id " cmd)
+                   "Id=bluetooth.service\n\nId=chrony.service\n")
+                  (t (error "Unexpected command %s" cmd))))))
+    (should (equal '(("bluetooth" ["bluetooth" "enabled" "running"])
+                     ("dbus-org.bluez" ["dbus-org.bluez" "alias" "running"])
+                     ("chronyd" ["chronyd" "alias" "failed"]))
+                   (daemons-systemd--list)))
+    ;; Templates are not asked about: systemctl show rejects them.
+    (should (equal "systemctl show -p Id dbus-org.bluez.service chronyd.service"
+                   (seq-find (lambda (cmd) (string-match-p " show " cmd)) commands)))
+    (should (= 3 (length commands)))))
+
+(ert-deftest systemd-list-without-aliases-makes-no-show-call-test ()
+  (let* ((daemons-systemd-color nil)
+         (daemons-systemd-is-user nil)
+         (commands nil)
+         (daemons--shell-command-to-string-fun
+          (lambda (cmd) (push cmd commands)
+            (if (string-match-p "list-unit-files" cmd)
+                "foo.service enabled"
+              "  foo.service loaded active running Foo"))))
+    (daemons-systemd--list)
+    (should (= 2 (length commands)))))
+
+(ert-deftest systemd-list-alias-show-fails-test ()
+  "If systemctl show does not resolve the aliases, they show inactive."
+  (let* ((daemons-systemd-color nil)
+         (daemons--shell-command-to-string-fun
+          (lambda (cmd)
+            (cond ((string-match-p "list-unit-files" cmd) "dbus-org.bluez.service alias")
+                  ((string-match-p "list-units" cmd)
+                   "  bluetooth.service loaded active running Bluetooth")
+                  (t "Failed to connect to bus")))))
+    (should (equal '(("dbus-org.bluez" ["dbus-org.bluez" "alias" "inactive"]))
+                   (daemons-systemd--list)))))
+
+(ert-deftest systemd-list-alias-show-stops-early-test ()
+  "Aliases before one systemctl show rejects are still resolved."
+  (let* ((daemons-systemd-color nil)
+         (daemons-systemd-is-user nil)
+         (daemons--shell-command-to-string-fun
+          (lambda (cmd)
+            (cond ((string-match-p "list-unit-files" cmd)
+                   "dbus-org.bluez.service alias\nweird.service alias")
+                  ((string-match-p "list-units" cmd)
+                   "  bluetooth.service loaded active running Bluetooth")
+                  (t "Id=bluetooth.service\nFailed to get properties: weird")))))
+    (should (equal '(("dbus-org.bluez" ["dbus-org.bluez" "alias" "running"])
+                     ("weird" ["weird" "alias" "inactive"]))
+                   (daemons-systemd--list)))))
